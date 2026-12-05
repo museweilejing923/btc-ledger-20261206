@@ -1,186 +1,235 @@
-# BTC Ledger bot: drawdown-budget momentum rotation.
+#!/usr/bin/env python3
+# BTC Ledger bot: slow-trend single position with a drawdown circuit breaker.
 #
 # Protocol (agent-fun/btc-ledger/v1): one JSON candle per line on stdin
 # ({"asset":"ETH","t":<close ms>,"open":"...","high":"...","low":"...","close":"...","volume":"0"},
 # prices in pBTC per unit), answered with exactly one decision line on stdout
 # ({"action":"hold"} | {"action":"buy","pct":N} | {"action":"sell","pct":N}, N a whole
 # number 20..100), flushed before the next line is read. Decisions fill at the asset's
-# next candle open with a 0.3% fee. The score is final BTC x (1 - worst drawdown), so
-# the bot trades rarely, sizes by proven trend, and defends equity drawdown first.
+# next candle open with a 0.3% fee. The score is final BTC x (1 - worst drawdown).
 #
-# Strategy in one paragraph: hold at most one asset (the cross-sectional strongest of
-# ETH/SOL/RAY versus BTC). Enter on a confirmed uptrend (EMA alignment, volatility-
-# scaled 4h momentum, 12h momentum positive, trend-efficiency gate, near a rolling
-# high) or on an uptrend dip that reclaims the fast EMA. Start at 35% of holdings,
-# pyramid +30/+35 only as the position gains. Exit on a 2.2% hard stop, a gain-
-# activated trailing stop, a sustained slow-EMA break, a dead-trade time stop, or an
-# equity drawdown budget breach (which also pauses and tightens the next episode).
-# If nothing ever triggers, one small late trade keeps the entry prize-eligible.
-# No randomness: two runs on the same candles decide identically.
-
+# Strategy (see STRATEGY.md): hold at most one asset. Enter the strongest asset
+# whose 56-step (14h) momentum is at least +1.6%, with 8-step momentum positive
+# and price at or above its 56-step average, sized at 45% of total holdings.
+# Exit fully on a 2% equity drawdown (then pause 24 steps), a -2.5% position
+# stop, or 56-step momentum below -0.7%. If nothing has traded by step 200,
+# take a 20% position in the strongest asset for 16 steps so the entry
+# qualifies for prizes.
+#
+# The bot mirrors the ledger itself: a decision fills at the next step's open,
+# which is only known when that asset's next candle arrives. History is
+# indexed by step (from candle timestamps); a missing candle is filled with
+# the asset's last close so momentum windows stay aligned. No randomness, no
+# wall clock: two runs on the same candles decide identically.
 import json
-import math
 import sys
 
-STEP_MS = 900000
+PBTC = 10 ** 12
+QTY = 10 ** 12
+STEP_MS = 900_000
 ASSETS = ("ETH", "SOL", "RAY")
 HOLD = {"action": "hold"}
 
-EMA_FAST = 8
-EMA_SLOW = 32
-MOM_A = 16
-MOM_B = 48
-VOL_LOOK = 24
-ENTRY_ZA = 1.0
-ENTRY_MOM_A = 0.005
-ENTRY_MOM_B = 0.004
-ENTRY_ER = 0.25
-DIP_DD_LO = 0.018
-DIP_DD_HI = 0.055
-DIP_M4 = 0.003
-DIP_MOM_B_FLOOR = -0.005
-W_INIT = 35
-ADD1_GAIN = 0.010
-ADD1 = 30
-ADD2_GAIN = 0.025
-ADD2 = 35
-HARD_STOP = 0.022
-TRAIL_ACT_GAIN = 0.015
-TRAIL_K = 5.0
-TRAIL_MIN = 0.020
-TRAIL_MAX = 0.035
-LOCK_GAIN = 0.05
-LOCK_K = 3.0
-LOCK_MIN = 0.014
-TIME_STOP_STEPS = 28
-TIME_STOP_GAIN = 0.003
-DD_NO_ADD = 0.012
-DD_EXIT = 0.02
-DD_COOLDOWN = 20
-COOLDOWN = 8
-BEAR_MOM_B = -0.012
-BEAR_ZA_MULT = 1.5
-BEAR_W_CAP = 40
-MAX_TRADES_SOFT = 30
-FALLBACK_STEP = 175
-FALLBACK_HOLD = 12
-NO_BUY_AFTER = 260
-LATE_STEP = 240
-LATE_ZA_MULT = 1.4
+LOOKBACK = 56          # 14 hours of 15-minute steps
+ENTRY_MOM = 0.016      # +1.6% over the lookback
+EXIT_MOM = -0.007      # leave when lookback momentum falls below -0.7%
+SIZE = 45              # percent of total holdings per entry
+STOP_LOSS = 0.025      # -2.5% position stop
+DD_HALT = 0.02         # 2% equity drawdown: exit and pause
+DD_COOLDOWN = 24       # steps paused after a drawdown exit
+COOLDOWN = 8           # steps between an exit and the next entry
+MAX_TRADES = 18        # filled trades after which no new entries
+LATE_STEP = 240        # from here the entry bar rises
+LATE_MULT = 1.8
+NO_ENTRY_STEP = 268    # no new entries at or after this step
+FALLBACK_STEP = 200    # qualifying-trade deadline
+FALLBACK_SIZE = 20
+FALLBACK_HOLD = 16
+
+
+def after_fee(x):
+    return x * 9970 // 10000
+
+
+def value(q, p):
+    return q * p // QTY
 
 
 class Bot:
     def __init__(self):
-        self.hist = {a: [] for a in ASSETS}
-        self.qty = {a: 0.0 for a in ASSETS}
-        self.btc = 1.0
-        self.pending = {}
-        self.pos = {a: None for a in ASSETS}
-        self.cool_until = {a: -1 for a in ASSETS}
-        self.dd_cool_until = -1
-        self.step = -1
-        self.last_t = None
+        self.t0 = None
+        self.closes = {a: {} for a in ASSETS}   # asset -> step -> close (pBTC int)
+        self.latest = {}                        # asset -> last close
+        self.btc = PBTC
+        self.qty = {a: 0 for a in ASSETS}
+        self.pending = []                       # dicts: asset, side, amount, step
+        self.entry = {}                         # asset -> {"price": float, "step": int}
+        self.eq_peak = 1.0
+        self.eq_dd = 0.0
+        self.last_exit_step = -10 ** 9
         self.trades = 0
-        self.budget_peak = 1.0
-        self.dd_exit_cur = DD_EXIT
-        self.fallback_done = False
-        self.fallback_exit_step = None
+        self.halt_until = -1
+        self.fallback_asset = None
 
-    # Ledger mirror: an order decided on an asset's line fills at that asset's next
-    # candle open when it closes exactly one step later; otherwise it was rejected.
-    # Fills of a step land before its lines, so at a new step every pending order is
-    # first applied provisionally at the asset's latest close, then corrected to the
-    # true open when that asset's own line arrives.
-    def _prov(self):
-        for a, pd in self.pending.items():
-            if pd.get("prov") or not self.hist[a]:
-                continue
-            ref = self.hist[a][-1]
-            if pd["side"] == "buy":
-                self.btc -= pd["spend"]
-                pd["qty"] = pd["spend"] * 0.997 / ref
-                self.qty[a] += pd["qty"]
-            else:
-                pd["proceeds"] = pd["qty"] * ref * 0.997
-                self.btc += pd["proceeds"]
-                self.qty[a] -= pd["qty"]
-            pd["prov"] = True
-            self.trades += 1
+    # ---------- history / signals ----------
+    def _series(self, a, step):
+        """Closes for steps 0..step with gaps filled by the last close."""
+        d = self.closes[a]
+        out = []
+        last = None
+        for s in range(step + 1):
+            if s in d:
+                last = d[s]
+            if last is not None:
+                out.append(last)
+        return out
 
-    def _correct(self, a, o, t):
-        pd = self.pending.get(a)
-        if pd is None:
-            return
-        if t == pd["t"] + STEP_MS:
-            if pd.get("prov"):
-                if pd["side"] == "buy":
-                    self.qty[a] += pd["spend"] * 0.997 / o - pd["qty"]
-                else:
-                    self.btc += pd["qty"] * o * 0.997 - pd["proceeds"]
-            else:
-                if pd["side"] == "buy":
-                    self.btc -= pd["spend"]
-                    self.qty[a] += pd["spend"] * 0.997 / o
-                else:
-                    self.btc += pd["qty"] * o * 0.997
-                    self.qty[a] -= pd["qty"]
-                self.trades += 1
-            if pd["side"] == "buy" and self.pos[a] is None:
-                self.pos[a] = {"entry_px": o, "peak": o, "entry_step": self.step, "adds": 0, "below": 0}
-            if pd["side"] == "sell" and self.qty[a] <= 1e-12:
-                self.qty[a] = 0.0
-                self.pos[a] = None
-            del self.pending[a]
-        elif t > pd["t"] + STEP_MS:
-            if pd.get("prov"):
-                if pd["side"] == "buy":
-                    self.btc += pd["spend"]
-                    self.qty[a] -= pd["qty"]
-                else:
-                    self.btc -= pd["proceeds"]
-                    self.qty[a] += pd["qty"]
-                self.trades -= 1
-            del self.pending[a]
-
-    def equity(self):
-        e = self.btc
-        for a in ASSETS:
-            if self.qty[a] > 0 and self.hist[a]:
-                e += self.qty[a] * self.hist[a][-1]
-        return e
-
-    def _ema(self, xs, n):
-        k = 2.0 / (n + 1)
-        e = xs[0]
-        for x in xs[1:]:
-            e = x * k + e * (1 - k)
-        return e
-
-    def _mom(self, xs, n):
-        return xs[-1] / xs[-1 - n] - 1.0 if len(xs) > n else None
-
-    def _vol(self, xs):
-        if len(xs) < 6:
-            return 0.003
-        rets = [math.log(xs[i] / xs[i - 1]) for i in range(max(1, len(xs) - VOL_LOOK), len(xs))]
-        m = sum(rets) / len(rets)
-        return math.sqrt(sum((r - m) ** 2 for r in rets) / len(rets)) or 0.003
-
-    def _score(self, a):
-        xs = self.hist[a]
-        if len(xs) < MOM_B + 2:
+    def mom(self, a, step, n):
+        cs = self._series(a, step)
+        if len(cs) <= n:
             return None
-        ma = self._mom(xs, MOM_A)
-        mb = self._mom(xs, MOM_B)
-        v = self._vol(xs)
-        za = ma / (v * math.sqrt(MOM_A))
-        zb = mb / (v * math.sqrt(MOM_B))
-        seg = xs[-32:]
-        path = sum(abs(seg[i] - seg[i - 1]) for i in range(1, len(seg)))
-        er = abs(seg[-1] - seg[0]) / path if path > 0 else 0.0
-        return {"ma": ma, "mb": mb, "vol": v, "za": za, "z": 0.65 * za + 0.35 * zb, "er": er,
-                "ema_f": self._ema(xs, EMA_FAST), "ema_s": self._ema(xs, EMA_SLOW),
-                "hi32": max(xs[-32:]), "hi16": max(xs[-16:]), "px": xs[-1], "m4": self._mom(xs, 4)}
+        return cs[-1] / cs[-1 - n] - 1.0
+
+    def sma(self, a, step, n):
+        cs = self._series(a, step)
+        if len(cs) < n:
+            return None
+        return sum(cs[-n:]) / n
+
+    # ---------- ledger mirror ----------
+    def equity(self):
+        e = float(self.btc)
+        for a, q in self.qty.items():
+            if q > 0 and a in self.latest:
+                e += value(q, self.latest[a])
+        return e / PBTC
+
+    def _process_fill(self, asset, step, o):
+        keep = []
+        for p in self.pending:
+            if p["asset"] != asset:
+                keep.append(p)
+                continue
+            if step > p["step"] + 1:
+                continue  # no candle at the next step: the order died
+            if step == p["step"] + 1:
+                if p["side"] == "buy":
+                    q = after_fee(p["amount"]) * QTY // o
+                    if q > 0:
+                        self.btc -= p["amount"]
+                        old = self.qty[asset]
+                        if old > 0 and asset in self.entry:
+                            ep = self.entry[asset]
+                            ep["price"] = (ep["price"] * old + o * q) / (old + q)
+                        else:
+                            self.entry[asset] = {"price": float(o), "step": step}
+                        self.qty[asset] += q
+                        self.trades += 1
+                else:
+                    self.btc += after_fee(value(p["amount"], o))
+                    self.qty[asset] -= p["amount"]
+                    self.trades += 1
+                    if self.qty[asset] <= 0:
+                        self.qty[asset] = 0
+                        self.entry.pop(asset, None)
+                continue
+            keep.append(p)
+        self.pending = keep
+
+    def _buy(self, asset, step, pct_desired):
+        eq = self.equity() * PBTC
+        if eq <= 0:
+            return None
+        waiting = sum(p["amount"] for p in self.pending if p["side"] == "buy")
+        afford = int((self.btc - waiting) * 100 // eq)
+        pct = min(int(pct_desired), afford)
+        if pct < 20:
+            return None
+        want = int(eq) * pct // 100
+        self.pending.append({"asset": asset, "side": "buy", "amount": want, "step": step})
+        return {"action": "buy", "pct": pct}
+
+    def _sell_all(self, asset, step, c):
+        left = self.qty[asset] - sum(
+            p["amount"] for p in self.pending
+            if p["side"] == "sell" and p["asset"] == asset)
+        if left <= 0:
+            return None
+        want = int(self.equity() * PBTC)
+        q = want * QTY // c
+        if q == 0:
+            return None
+        self.pending.append({"asset": asset, "side": "sell",
+                             "amount": min(q, left), "step": step})
+        self.last_exit_step = step
+        return {"action": "sell", "pct": 100}
+
+    def held_asset(self):
+        for a in ASSETS:
+            if self.qty[a] > 0:
+                return a
+        return None
+
+    # ---------- strategy ----------
+    def _qualifies(self, a, step):
+        m = self.mom(a, step, LOOKBACK)
+        m8 = self.mom(a, step, 8)
+        s = self.sma(a, step, LOOKBACK)
+        if m is None or m8 is None or s is None:
+            return None
+        need = ENTRY_MOM * (LATE_MULT if step >= LATE_STEP else 1.0)
+        if m >= need and m8 > 0 and self.latest[a] >= s:
+            return m
+        return None
+
+    def logic(self, a, step, c):
+        held = self.held_asset()
+        if held == a:
+            ep = self.entry.get(a)
+            if ep is None:
+                return None
+            if self.eq_dd >= DD_HALT:
+                self.halt_until = step + DD_COOLDOWN
+                return self._sell_all(a, step, c)
+            gain = c / ep["price"] - 1.0
+            if gain <= -STOP_LOSS:
+                return self._sell_all(a, step, c)
+            m = self.mom(a, step, LOOKBACK)
+            if m is not None and m < EXIT_MOM:
+                return self._sell_all(a, step, c)
+            if self.fallback_asset == a and step - ep["step"] >= FALLBACK_HOLD:
+                self.fallback_asset = None
+                return self._sell_all(a, step, c)
+            return None
+        if held is not None:
+            return None
+        if step >= NO_ENTRY_STEP:
+            return None
+        if self.trades == 0 and step >= FALLBACK_STEP and step >= self.halt_until:
+            ms = {b: self.mom(b, step, LOOKBACK) for b in ASSETS}
+            ms = {b: v for b, v in ms.items() if v is not None}
+            if ms and max(ms, key=ms.get) == a:
+                d = self._buy(a, step, FALLBACK_SIZE)
+                if d:
+                    self.fallback_asset = a
+                    return d
+            return None
+        if step < self.halt_until:
+            return None
+        if self.trades >= MAX_TRADES:
+            return None
+        if step - self.last_exit_step < COOLDOWN:
+            return None
+        ma = self._qualifies(a, step)
+        if ma is None:
+            return None
+        for b in ASSETS:
+            if b == a:
+                continue
+            mb = self._qualifies(b, step)
+            if mb is not None and mb > ma:
+                return None
+        return self._buy(a, step, SIZE)
 
     def decide(self, line):
         try:
@@ -193,143 +242,29 @@ class Bot:
         o_s, c_s = c.get("open"), c.get("close")
         if a not in ASSETS or type(t) is not int:
             return HOLD
-        if not (isinstance(o_s, str) and o_s.isdigit() and isinstance(c_s, str) and c_s.isdigit()):
+        if not (isinstance(o_s, str) and o_s.isdigit()
+                and isinstance(c_s, str) and c_s.isdigit()):
             return HOLD
         if len(o_s) > 20 or len(c_s) > 20:
             return HOLD
-        o = int(o_s) / 1e12
-        px = int(c_s) / 1e12
+        o = int(o_s)
+        px = int(c_s)
         if o <= 0 or px <= 0:
             return HOLD
-        if self.last_t is None or t != self.last_t:
-            self.step += 1
-            self.last_t = t
-            self._prov()
-        self._correct(a, o, t)
-        self.hist[a].append(px)
-        pos = self.pos[a]
-        if pos is not None:
-            pos["peak"] = max(pos["peak"], px)
+        if self.t0 is None:
+            self.t0 = t
+        step = (t - self.t0) // STEP_MS
+        if step < 0:
+            return HOLD
+        self._process_fill(a, step, o)
+        self.closes[a][step] = px
+        self.latest[a] = px
         eq = self.equity()
-        self.budget_peak = max(self.budget_peak, eq)
-        dd = 1 - eq / self.budget_peak
-        sc = self._score(a)
-        held = self.qty[a] > 1e-12
-
-        if held and pos is not None:
-            gain = px / pos["entry_px"] - 1.0
-            if self.fallback_exit_step is not None and self.step >= self.fallback_exit_step:
-                return self._sell(a, 100, eq)
-            if dd >= self.dd_exit_cur and gain < 0:
-                self.dd_cool_until = self.step + DD_COOLDOWN
-                self.budget_peak = eq
-                self.dd_exit_cur = max(0.012, self.dd_exit_cur * 0.8)
-                return self._exit(a, eq)
-            if gain <= -HARD_STOP:
-                return self._exit(a, eq)
-            if sc is not None:
-                pos["below"] = pos["below"] + 1 if px < sc["ema_s"] else 0
-                if pos["below"] >= 2 and sc["ma"] < 0:
-                    return self._exit(a, eq)
-                if gain >= TRAIL_ACT_GAIN:
-                    if gain >= LOCK_GAIN:
-                        trail = min(TRAIL_MAX, max(LOCK_MIN, LOCK_K * sc["vol"]))
-                    else:
-                        trail = min(TRAIL_MAX, max(TRAIL_MIN, TRAIL_K * sc["vol"]))
-                    if px < pos["peak"] * (1 - trail):
-                        return self._exit(a, eq)
-                if self.step - pos["entry_step"] >= TIME_STOP_STEPS and gain < TIME_STOP_GAIN and sc["ma"] < 0:
-                    return self._exit(a, eq)
-                if dd < DD_NO_ADD and self.step < NO_BUY_AFTER:
-                    if pos["adds"] == 0 and gain >= ADD1_GAIN and sc["za"] > 0.5:
-                        pos["adds"] = 1
-                        return self._buy(a, ADD1, eq)
-                    if pos["adds"] == 1 and gain >= ADD2_GAIN and sc["za"] > 0.5:
-                        pos["adds"] = 2
-                        return self._buy(a, ADD2, eq)
-            return HOLD
-
-        # Flat here: keep a single position across the book (a pending buy commits).
-        if any(self.qty[b] > 1e-12 or (b in self.pending and self.pending[b]["side"] == "buy") for b in ASSETS):
-            return HOLD
-        if sc is None or self.step >= NO_BUY_AFTER:
-            return HOLD
-        if dd >= DD_NO_ADD and self.step >= self.dd_cool_until:
-            self.budget_peak = eq
-            self.dd_exit_cur = max(0.012, self.dd_exit_cur * 0.85)
-            self.dd_cool_until = self.step + 8
-            dd = 0.0
-        if self.step < self.cool_until[a] or self.step < self.dd_cool_until or dd >= DD_NO_ADD:
-            return HOLD
-        scores = {}
-        for b in ASSETS:
-            sb = self._score(b)
-            if sb:
-                scores[b] = sb
-        if scores:
-            best = max(scores, key=lambda b: scores[b]["z"])
-            if best != a and scores[best]["z"] > sc["z"] + 0.25:
-                return HOLD
-        bear = bool(scores) and (sum(s["mb"] for s in scores.values()) / len(scores) < BEAR_MOM_B)
-        kind = self._entry(a, sc, bear)
-        if kind:
-            w = W_INIT
-            if kind == "dip":
-                w = min(w, 40)
-            if bear:
-                w = min(w, BEAR_W_CAP)
-            return self._buy(a, w, eq)
-        if not self.fallback_done and self.trades == 0 and self.step >= FALLBACK_STEP:
-            if scores and max(scores, key=lambda b: scores[b]["mb"]) == a:
-                self.fallback_done = True
-                self.fallback_exit_step = self.step + FALLBACK_HOLD
-                return self._buy(a, 20, eq)
-        return HOLD
-
-    def _entry(self, a, sc, bear):
-        za_req = ENTRY_ZA * (BEAR_ZA_MULT if bear else 1.0)
-        if self.step >= LATE_STEP:
-            za_req *= LATE_ZA_MULT
-        aligned = sc["px"] > sc["ema_f"] > sc["ema_s"]
-        breakout = sc["px"] >= sc["hi16"] * 0.999 or sc["px"] >= sc["hi32"] * 0.998
-        if (aligned and breakout and sc["za"] >= za_req and sc["ma"] >= ENTRY_MOM_A
-                and sc["mb"] >= ENTRY_MOM_B and sc["er"] >= ENTRY_ER):
-            if self.trades >= MAX_TRADES_SOFT and sc["za"] < za_req * 1.6:
-                return None
-            return "trend"
-        xs = self.hist[a]
-        dd_hi = 1 - sc["px"] / sc["hi32"]
-        crossed = len(xs) >= 2 and xs[-2] <= sc["ema_f"] * 1.002 and sc["px"] > sc["ema_f"]
-        if (not bear and sc["ema_f"] > sc["ema_s"] and DIP_DD_LO <= dd_hi <= DIP_DD_HI and crossed
-                and sc["m4"] is not None and sc["m4"] > DIP_M4 and sc["mb"] > DIP_MOM_B_FLOOR):
-            return "dip"
-        return None
-
-    def _exit(self, a, eq):
-        self.cool_until[a] = self.step + COOLDOWN
-        return self._sell(a, 100, eq)
-
-    def _buy(self, a, pct, eq):
-        pct = max(20, min(100, int(pct)))
-        spend = eq * pct / 100.0
-        waiting = sum(pd["spend"] for pd in self.pending.values() if pd["side"] == "buy")
-        avail = self.btc - waiting
-        if spend > avail:
-            pct = int(avail / eq * 100)
-            if pct < 20:
-                return HOLD
-            spend = eq * pct / 100.0
-        self.pending[a] = {"side": "buy", "t": self.last_t, "spend": spend}
-        return {"action": "buy", "pct": pct}
-
-    def _sell(self, a, pct, eq):
-        pct = max(20, min(100, int(pct)))
-        px = self.hist[a][-1]
-        q = min(eq * pct / 100.0 / px, self.qty[a])
-        if q <= 0:
-            return HOLD
-        self.pending[a] = {"side": "sell", "t": self.last_t, "qty": q}
-        return {"action": "sell", "pct": pct}
+        if eq > self.eq_peak:
+            self.eq_peak = eq
+        self.eq_dd = 1 - eq / self.eq_peak if self.eq_peak > 0 else 0.0
+        d = self.logic(a, step, px)
+        return d if d else HOLD
 
 
 def main():
@@ -345,4 +280,5 @@ def main():
         out.flush()
 
 
-main()
+if __name__ == "__main__":
+    main()
