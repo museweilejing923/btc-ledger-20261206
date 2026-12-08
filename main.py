@@ -10,7 +10,10 @@
 #
 # Strategy (see STRATEGY.md): hold at most one asset. Enter the strongest asset
 # whose 56-step (14h) momentum is at least +1.6%, with 8-step momentum positive
-# and price at or above its 56-step average, sized at 45% of total holdings.
+# and price at or above its 56-step average. Position size scales inversely
+# with the asset's realized 56-step volatility around a 40% base, so each
+# entry risks a roughly constant share of equity per step: calm trends are
+# sized up (to 65%), turbulent ones down (to the 20% minimum).
 # Exit fully on a 2% equity drawdown (then pause 24 steps), a -2.5% position
 # stop, or 56-step momentum below -0.7%. If nothing has traded by step 200,
 # take a 20% position in the strongest asset for 16 steps so the entry
@@ -22,6 +25,7 @@
 # the asset's last close so momentum windows stay aligned. No randomness, no
 # wall clock: two runs on the same candles decide identically.
 import json
+import math
 import sys
 
 PBTC = 10 ** 12
@@ -33,7 +37,10 @@ HOLD = {"action": "hold"}
 LOOKBACK = 56          # 14 hours of 15-minute steps
 ENTRY_MOM = 0.016      # +1.6% over the lookback
 EXIT_MOM = -0.007      # leave when lookback momentum falls below -0.7%
-SIZE = 45              # percent of total holdings per entry
+BASE_SIZE = 40         # entry size (percent) at neutral volatility
+NEUTRAL_VOL = 0.0035   # per-step log-return stdev that earns BASE_SIZE
+SIZE_MIN = 20          # protocol minimum for a buy
+SIZE_MAX = 65          # cap so one candle cannot spend the drawdown budget
 STOP_LOSS = 0.025      # -2.5% position stop
 DD_HALT = 0.02         # 2% equity drawdown: exit and pause
 DD_COOLDOWN = 24       # steps paused after a drawdown exit
@@ -95,6 +102,23 @@ class Bot:
         if len(cs) < n:
             return None
         return sum(cs[-n:]) / n
+
+    def realized_vol(self, a, step, n=LOOKBACK):
+        """Population stdev of the last n per-step log returns."""
+        cs = self._series(a, step)
+        if len(cs) < n + 1:
+            return None
+        rets = [math.log(cs[i] / cs[i - 1]) for i in range(len(cs) - n, len(cs))]
+        mean = sum(rets) / n
+        return math.sqrt(sum((r - mean) ** 2 for r in rets) / n)
+
+    def entry_size(self, a, step):
+        """Volatility-scaled entry size: constant risk per step, clamped."""
+        vol = self.realized_vol(a, step)
+        if vol is None or vol <= 0:
+            return BASE_SIZE
+        size = int(round(BASE_SIZE * NEUTRAL_VOL / vol))
+        return max(SIZE_MIN, min(SIZE_MAX, size))
 
     # ---------- ledger mirror ----------
     def equity(self):
@@ -229,7 +253,7 @@ class Bot:
             mb = self._qualifies(b, step)
             if mb is not None and mb > ma:
                 return None
-        return self._buy(a, step, SIZE)
+        return self._buy(a, step, self.entry_size(a, step))
 
     def decide(self, line):
         try:

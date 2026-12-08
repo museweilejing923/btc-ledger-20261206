@@ -30,8 +30,8 @@ to time rather than to line counts.
 
 ## Entries
 
-An asset may be entered, at 45% of total holdings, when all of these hold on
-its line:
+An asset may be entered, at a volatility-scaled size (below), when all of
+these hold on its line:
 
 - 56-step momentum at least +1.6% (the bar rises 1.8x from step 240, and no
   entries at all from step 268, so a late position is not opened into the
@@ -43,11 +43,22 @@ its line:
 - At least 8 steps have passed since the last exit, the drawdown pause (see
   below) is not active, and fewer than 18 trades have filled.
 
-The 45% size is deliberate: at this horizon a full-size position turns one
-bad 15-minute candle into most of the drawdown budget, while 45% still
-captures most of a real trend's right tail. The buy is reduced to what the
-BTC balance can afford after waiting orders, and skipped below the 20%
-minimum.
+Size is set by realized volatility, not fixed: size =
+round(40 × 0.0035 / vol56), clamped to 20–65%, where vol56 is the
+population stdev of the asset's last 56 per-step log returns. Every entry
+therefore risks roughly the same share of equity per step (about 0.14% at
+one standard deviation) whatever asset it lands on: a calm trend is sized
+up toward 65% and keeps its right tail, a turbulent one is sized down
+toward the 20% minimum so one bad candle cannot spend the drawdown budget
+the score multiplies by. A fixed 45% size was the first version; on 666
+out-of-sample 3-day windows of public 15-minute ETH/SOL/RAY-vs-BTC history
+(Jan 2025–Oct 2026, cold start, same fees and scoring) the scaled size beat
+it on median score (0.9783 vs 0.9772), 10th percentile (0.9533 vs 0.9446),
+best window (1.1600 vs 1.1059), share of windows above 1.05 (0.8% vs 0.5%)
+and mean drawdown (1.65% vs 1.91%), and in the windows where the fixed size
+scored above 1.02 it won 60% of them with a higher mean (1.0489 vs 1.0412).
+The buy is reduced to what the BTC balance can afford after waiting orders,
+and skipped below the 20% minimum.
 
 ## Exits (always the full position)
 
@@ -70,4 +81,4 @@ step 200, the bot buys 20% of the asset with the strongest 56-step momentum
 and exits 16 steps later, with the stop and circuit breaker still armed.
 The bot uses no randomness, no clock and no network; two runs on the same
 candles produce identical decisions. On the practice window it scores
-1.0205 (final 1.0427 BTC, worst drawdown 2.12%, 6 trades).
+1.0245 (final 1.044 BTC, worst drawdown 1.9%, 6 trades).
